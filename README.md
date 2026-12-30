@@ -39,6 +39,18 @@ Then, with no special rights:
    log and closes the client if it tries to log in at any other host, before the password is sent (this guard is
    built but not yet exercised in a live session).
 
+### Windows addons
+
+Install addons under the private client's `Interface\AddOns` folder. For Algalon this is
+`_forever_algalon_\Interface\AddOns`. The first copy starts with the official addons. From 1.2.3 onward
+the launcher excludes this directory from the game comparison. Adding, editing or removing an addon
+does not trigger a repair. A game update carries the entire private addon directory forward, including
+your choice to remove addons. Updates to official addons stay in the official client.
+
+Close the game and any addon manager before a refresh. Use physical directories. If the launcher
+cannot copy or verify the addons it leaves the current client in place. Other Interface files still
+follow game updates.
+
 Settings and the log are in `%LOCALAPPDATA%\<realm long name>\` (`launcher.ini`, `launcher.log`).
 
 ## Build
@@ -49,7 +61,7 @@ Visual Studio 2022 or newer with the "Desktop development with C++" workload.
 windows\build.cmd algalon     the official Algalon Forever launcher (algalon-launcher.exe)
 windows\build.cmd example     the template (example-launcher.exe)
 windows\test.cmd              tests of the hosts file logic (sample files only, the real hosts is never touched)
-                              and of the self-update helpers (JSON, versions, URLs, signature, request deadline)
+                              plus client refresh, addons, saved login, input detection and self-update checks
 ```
 
 On macOS, `bash macos/packaging/build.sh algalon` builds a universal application using the same
