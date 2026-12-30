@@ -638,7 +638,7 @@ static bool parse_hex(const wstr& hex, unsigned char* out, size_t n) {
 // leave the official game on our cache. The copy sits NEXT TO the official product folder, in the same World of
 // Warcraft folder:
 //   World of Warcraft\_forever_\                the official client (old beta: _classic_beta_), only read
-//   World of Warcraft\_forever_<id>_\            byte-identical copy without Cache, WTF, Logs, Errors; own Cache and WTF
+//   World of Warcraft\_forever_<id>_\            game files with separate Cache, WTF and Interface\AddOns
 // so the copy finds the game data at the same path (..\Data). Measured on 2026-10-11: a copy elsewhere with a junction to
 // Data broke the official game, because the data store records the path it was opened through in Data\data\shmem and
 // refuses any other path ("Tact instance creation failed. Error (16): container locked"); with the sibling copy the
@@ -814,7 +814,7 @@ static bool delete_tree_in(const wstr& path, const wstr& base) {
 
 // Manifest of a client folder: sorted "relative path|size|write time" lines, top-level COPY_SKIP names left out.
 // CopyFileW keeps the write time, so a correct copy has the same manifest as its source. False on any listing error.
-static bool manifest(const wstr& dir, const wstr& rel, bool top, std::vector<wstr>& out) {
+static bool manifest(const wstr& dir, const wstr& rel, bool top, std::vector<wstr>& out, bool legacy = false) {
     std::vector<WIN32_FIND_DATAW> items;
     if (!list_dir(dir, items)) return false;
     for (const auto& fd : items) {
@@ -822,9 +822,11 @@ static bool manifest(const wstr& dir, const wstr& rel, bool top, std::vector<wst
         wstr r = rel.empty() ? wstr(fd.cFileName) : rel + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;  // a link in the client folder: refuse
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // User addons belong to this client. Other Interface files still participate.
+            if (!legacy && !_wcsicmp(r.c_str(), L"Interface\\AddOns")) continue;
             if (runtime_file(lower(r) + L"\\")) continue;
             out.push_back(lower(r) + L"\\");
-            if (!manifest(dir + L"\\" + fd.cFileName, r, false, out)) return false;
+            if (!manifest(dir + L"\\" + fd.cFileName, r, false, out, legacy)) return false;
         } else if (runtime_file(lower(r))) {
             continue;
         } else {
@@ -834,12 +836,16 @@ static bool manifest(const wstr& dir, const wstr& rel, bool top, std::vector<wst
             out.push_back(lower(r) + part);
         }
     }
-    if (top) std::sort(out.begin(), out.end());
+    if (top) {
+        // A game without Interface can still have private addons. Its parent is implicit.
+        if (!legacy && std::find(out.begin(), out.end(), L"interface\\") == out.end()) out.push_back(L"interface\\");
+        std::sort(out.begin(), out.end());
+    }
     return true;
 }
 
 // Copies a folder tree (top-level COPY_SKIP names left out). Any listing or copy error fails the whole copy.
-static bool copy_tree(const wstr& src, const wstr& dst, bool top, uint64_t& bytes) {
+static bool copy_tree(const wstr& src, const wstr& dst, bool top, uint64_t& bytes, bool interfaceDir = false) {
     if (!CreateDirectoryW(dst.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
     std::vector<WIN32_FIND_DATAW> items;
     if (!list_dir(src, items)) {
@@ -854,7 +860,8 @@ static bool copy_tree(const wstr& src, const wstr& dst, bool top, uint64_t& byte
             return false;
         }
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!copy_tree(s, d, false, bytes)) return false;
+            if (interfaceDir && !_wcsicmp(fd.cFileName, L"AddOns")) continue;
+            if (!copy_tree(s, d, false, bytes, top && !_wcsicmp(fd.cFileName, L"Interface"))) return false;
         } else {
             if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) {
                 say(L"own client: cannot copy %s (error %lu)", s.c_str(), GetLastError());
@@ -877,16 +884,16 @@ static uint64_t fnv(uint64_t h, const void* p, size_t n) {
     return h;
 }
 
-// Identity of the official build: the bytes of .build.info plus the full manifest of the product folder. Empty on error.
-static wstr build_key(const wstr& root, const wstr& product, std::vector<wstr>* mf = nullptr) {
+// Hash .build.info and managed files. Reproduce v2 only to recognize a pre-1.2.3 installation.
+static wstr build_key(const wstr& root, const wstr& product, std::vector<wstr>* mf = nullptr, bool legacy = false) {
     std::string bi;
     std::vector<wstr> m;
-    if (!read_file(root + L"\\.build.info", bi) || !manifest(product, L"", true, m) || m.empty()) return L"";
+    if (!read_file(root + L"\\.build.info", bi) || !manifest(product, L"", true, m, legacy) || m.empty()) return L"";
     uint64_t h = fnv(1469598103934665603ULL, bi.data(), bi.size());
     for (const wstr& l : m) h = fnv(h, l.data(), (l.size() + 1) * sizeof(wchar_t));
     if (mf) *mf = m;
     wchar_t hex[40];
-    _snwprintf_s(hex, 40, _TRUNCATE, L"v2-%016llx-%zu", (unsigned long long)h, m.size());
+    _snwprintf_s(hex, 40, _TRUNCATE, legacy ? L"v2-%016llx-%zu" : L"v3-%016llx-%zu", (unsigned long long)h, m.size());
     return hex;
 }
 
@@ -999,6 +1006,23 @@ static void archive_official_wdb(const wstr& official_product) {
         if (!delete_tree_in(arch + L"\\" + sets[i], arch)) say(L"official cache archive: could not remove old set %s", sets[i].c_str());
 }
 
+// Seed from the official client only on first install. For every upgrade
+// use the complete private tree, including local edits and intentional deletions.
+static bool addon_snapshot(const wstr& root, std::vector<wstr>& files) {
+    for (const wstr& path : {root, root + L"\\Interface", root + L"\\Interface\\AddOns"}) {
+        DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+        }
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
+    files.push_back(L"addons\\");
+    if (!manifest(root + L"\\Interface\\AddOns", L"AddOns", false, files)) return false;
+    std::sort(files.begin(), files.end());
+    return true;
+}
+
 // Makes sure <product><id>_ (next to the official product folder) is a current, complete copy of the official
 // client; returns its path, or empty and a reason. The previous copy is kept as <copy>.old until a session with the new
 // copy has succeeded (wWinMain removes it then).
@@ -1008,14 +1032,35 @@ static wstr prepare_own_client(const wstr& root, const wstr& product, const wstr
     wstr key = build_key(root, product, &mf);
     if (key.empty()) { why = L"cannot read the official client files"; return L""; }
     if (exists(stage) && !delete_own(stage, own)) { why = L"cannot remove an unfinished copy " + stage; return L""; }
+    DWORD attrs = GetFileAttributesW(own.c_str());
+    const bool installed = attrs != INVALID_FILE_ATTRIBUTES;
+    DWORD error = installed ? ERROR_SUCCESS : GetLastError();
+    if ((!installed && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) ||
+        (installed && (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)))) {
+        why = L"cannot access a physical client directory at " + own;
+        return L"";
+    }
+    if (!installed && exists(old)) { why = L"previous client needs recovery from " + old; return L""; }
     std::string have;
-    if (read_file(own + L"\\" REALM_ID L"-client.txt", have) && to_wide(have) == key) {
-        std::vector<wstr> cur;  // the existing copy must still match the official files one for one
-        if (manifest(own, L"", true, cur) && cur == mf) return own;
+    wstr marker = own + L"\\" REALM_ID L"-client.txt";
+    if (installed && read_file(marker, have) && (to_wide(have) == key ||
+        (have.compare(0, 3, "v2-") == 0 && to_wide(have) == build_key(root, product, nullptr, true)))) {
+        std::vector<wstr> cur;
+        if (manifest(own, L"", true, cur) && cur == mf) {
+            // Adopt an existing verified copy without rebuilding just to migrate the marker.
+            if (to_wide(have) != key && !write_atomic(marker, to_utf8(key), false)) {
+                why = L"cannot update " + marker;
+                return L"";
+            }
+            return own;
+        }
         say(L"own client: the copy no longer matches the official files, rebuilding");
     }
+    const wstr& source = installed ? own : product;
+    std::vector<wstr> addons;
+    if (!addon_snapshot(source, addons)) { why = L"cannot read physical addon files in " + source; return L""; }
     uint64_t need = 200ULL << 20;
-    for (const wstr& l : mf) {
+    for (const auto* files : {&mf, &addons}) for (const wstr& l : *files) {
         size_t a = l.find(L'|'), b = a == wstr::npos ? a : l.find(L'|', a + 1);
         if (b != wstr::npos) need += _wcstoui64(l.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
     }
@@ -1035,6 +1080,11 @@ static wstr prepare_own_client(const wstr& root, const wstr& product, const wstr
               same_bytes(product + L"\\" + exe_name, stage + L"\\" + exe_name) &&
               same_bytes(product + L"\\" + loader_of(exe_name), stage + L"\\" + loader_of(exe_name)) &&
               build_key(root, product) == key;  // an update running during the copy changes the key
+    if (ok && !addons.empty()) {
+        wstr ui = stage + L"\\Interface";
+        ok = (is_dir(ui) || CreateDirectoryW(ui.c_str(), nullptr)) &&
+             copy_tree(source + L"\\Interface\\AddOns", ui + L"\\AddOns", false, bytes);
+    }
     // settings survive a rebuild: our WTF from the previous copy, or the official Config.wtf the first time
     wstr wtf = stage + L"\\WTF";
     uint64_t unused = 0;
@@ -1042,13 +1092,16 @@ static wstr prepare_own_client(const wstr& root, const wstr& product, const wstr
     if (ok && is_dir(own + L"\\WTF")) ok = copy_tree(own + L"\\WTF", wtf, false, unused);
     else if (ok && exists(product + L"\\WTF\\Config.wtf"))
         ok = CopyFileW((product + L"\\WTF\\Config.wtf").c_str(), (wtf + L"\\Config.wtf").c_str(), FALSE) != FALSE;
+    std::vector<wstr> staged, current;
+    if (ok) ok = addon_snapshot(stage, staged) && staged == addons &&
+                 addon_snapshot(source, current) && current == addons && build_key(root, product) == key;
     if (ok) ok = write_file(stage + L"\\" REALM_ID L"-client.txt", to_utf8(key));
     if (!ok) {
         delete_own(stage, own);
         why = L"copying the client failed or the copy is incomplete (is Battle.net updating the game?)";
         return L"";
     }
-    if (is_dir(own)) {
+    if (installed) {
         if (exists(old) && !delete_own(old, own)) { delete_own(stage, own); why = L"cannot remove " + old; return L""; }
         if (!MoveFileW(own.c_str(), old.c_str())) { delete_own(stage, own); why = L"the current copy is in use"; return L""; }
     }

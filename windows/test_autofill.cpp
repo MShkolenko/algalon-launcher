@@ -1,5 +1,6 @@
 // Offline checks of the autofill probe on saved frames (autofill_debug=1 saves probe<N>_0..3.bmp):
-//   test_autofill.exe <dir> <N>
+//   test_autofill.exe                 synthetic checks only
+//   test_autofill.exe <dir> <N>       also check a captured probe
 // Runs the real detector (changed, blobs, judge) on the frames as captured, then on altered copies that must NOT pass
 // as a masked field: the second glyph replaced by another image (a clear monospaced field), the erase left undone
 // (a stray character), the caret removed from the erase frame, and a second distinct field (must be refused). Exit 0 only if every case gives what it must.
@@ -51,7 +52,44 @@ static void expect(const wchar_t* name, int got, bool good, const Verdict& v) {
     if (!good) ++failures;
 }
 
+// Reproduce a 25-pixel caret at 1080p without storing any login screen. The two stars are
+// eight pixels apart even though the first caret movement rounds up to nine.
+static void check_alignment() {
+    Frame blank;
+    blank.w = 96;
+    blank.h = 1080;
+    blank.px.resize(blank.w * blank.h * 4);
+    auto paint = [](Frame& f, int x, int y, int w, int h) {
+        for (int j = y; j < y + h; ++j)
+            for (int i = x; i < x + w; ++i)
+                for (int c = 0; c < 3; ++c) f.px[(j * f.w + i) * 4 + c] = 220;
+    };
+    auto star = [&](Frame& f, int x) {
+        paint(f, x + 2, 102, 1, 9);
+        paint(f, x, 105, 5, 2);
+    };
+    Frame first = blank, both = blank, erased = blank;
+    star(first, 35);
+    paint(first, 41, 100, 2, 25);
+    star(both, 35);
+    paint(both, 49, 100, 2, 25);
+    paint(erased, 32, 100, 2, 25);
+    Frame different = both;
+    paint(different, 43, 102, 5, 9);
+    star(both, 43);
+    Verdict v;
+    int r = detect(blank, first, both, erased, v);
+    expect(L"rounded 9/8 advance", r, r == 1 && v.glyph_distance == 0, v);
+    r = detect(blank, first, different, erased, v);
+    expect(L"different glyph at rounded advance", r, r == 2, v);
+    paint(both, 35, 115, 2, 3);
+    r = detect(blank, first, both, erased, v);
+    expect(L"first glyph changed during probe", r, r != 1, v);
+}
+
 int wmain(int argc, wchar_t** argv) {
+    check_alignment();
+    if (argc == 1) return failures ? 1 : 0;
     if (argc != 3) return 2;
     std::wstring base = std::wstring(argv[1]) + L"\\probe" + argv[2] + L"_";
     Frame f[4];

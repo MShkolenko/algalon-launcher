@@ -448,7 +448,28 @@ static Verdict judge(HWND h, const Frame& f0, const Frame& f1, const Frame& f2, 
     v.x1 = x1;
     v.x2 = x2;
     // a mask: the same advance and the same image twice; anything else is text shown as typed
-    v.masked = abs(adv1 - adv2) <= 1 && v.glyph_distance <= 24;
+    constexpr int mask_limit = 24;
+    v.masked = abs(adv1 - adv2) <= 1 && v.glyph_distance <= mask_limit;
+    // At 1080p the caret advances 9 then 8 pixels for two identical masks. With one pixel of rounding,
+    // also compare from the right edges in the frame showing both glyphs. Require the first glyph to
+    // have stayed still and every aligned pixel to agree within the existing change tolerance.
+    if (!v.masked && abs(adv1 - adv2) == 1 && gw >= 3) {
+        long long aligned = 0;
+        for (int y = y0; y <= y1; ++y)
+            for (int k = 2; k <= gw + 3; ++k) {
+                size_t left = static_cast<size_t>(y) * w + x1 - k, right = left + adv2;
+                if (m12[left]) return v;
+                int d = 0;
+                for (int c = 0; c < 3; ++c) d += abs(f2.px[left * 4 + c] - f2.px[right * 4 + c]);
+                if (d > 60) return v;
+                aligned += d;
+            }
+        int distance = static_cast<int>(aligned / (band * (gw + 2)));
+        if (distance <= mask_limit) {
+            v.glyph_distance = distance;
+            v.masked = true;
+        }
+    }
     return v;
 }
 
