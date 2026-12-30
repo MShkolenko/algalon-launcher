@@ -70,9 +70,9 @@ signing limitations, local tests and the verified baseline result.
 
 ## Verify a release
 
-The build is deterministic (`/Brepro`): the same source and profile give a byte-identical exe. To check that a
-released `algalon-launcher.exe` is exactly this code, check out the release tag, run `windows\build.cmd algalon` and
-compare the SHA256 of your exe with the one published in the release.
+Check out the release tag and build the Algalon profile with the same stable MSVC toolset and Windows SDK
+as the release. Run `windows\build.cmd algalon` and compare the SHA-256 with the published checksum.
+Windows 1.2.3 disables function-level linking to keep the result independent of the checkout path.
 
 ## Your own realm
 
